@@ -52,23 +52,49 @@ export async function prepare({ url }: { url: string }): Promise<Draft> {
   } catch (error) { await fs.rm(folder, { recursive: true, force: true }); throw error; }
 }
 const active = new Set<string>();
-export async function connect({ id, fingerprint }: { id: string; fingerprint: string }, { paseo }: { paseo: { workspaces: { open: (path: string) => Promise<unknown> } } }): Promise<Draft> {
-  if (active.has(id)) throw new Error("Connection already in progress.");
+async function locked<T>(id: string, operation: () => Promise<T>): Promise<T> {
+  dir(id);
+  if (active.has(id)) throw new Error("An operation is already in progress for this connection.");
   active.add(id);
-  try {
+  try { return await operation(); } finally { active.delete(id); }
+}
+function sshCommand(id: string) {
+  const folder = dir(id);
+  return ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${path.join(folder, "known_hosts")}`, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-i", path.join(folder, "identity")].map(q).join(" ");
+}
+function validateAuthor(name: string, email: string) {
+  name = name.trim(); email = email.trim();
+  if (!name || !email || name.length > 200 || email.length > 320 || /[\r\n\0]/.test(name + email)) throw new Error("Enter both a valid name and email without line breaks.");
+  return { name, email };
+}
+async function writeAuthor(cwd: string, name: string, email: string) {
+  const author = validateAuthor(name, email);
+  await exec("git", ["-C", cwd, "config", "--local", "--replace-all", "--", "user.name", author.name], { timeout: 10000 });
+  await exec("git", ["-C", cwd, "config", "--local", "--replace-all", "--", "user.email", author.email], { timeout: 10000 });
+  return author;
+}
+function checkoutPath(id: string) { dir(id); return path.join(homedir(), "paseo-repositories", id); }
+function assertCheckout(d: Draft, id: string) {
+  if (d.id !== id || d.path !== checkoutPath(id)) throw new Error("Unexpected checkout path; refusing the operation.");
+}
+export async function connect({ id, fingerprint, author }: { id: string; fingerprint: string; author?: { name: string; email: string } }, { paseo }: { paseo: { workspaces: { open: (path: string) => Promise<unknown> } } }): Promise<Draft> {
+  return locked(id, async () => {
+    if (author) validateAuthor(author.name, author.email);
     const d = await read(id);
     if (fingerprint !== d.fingerprint) throw new Error("Host fingerprint changed. Review it again before connecting.");
+    assertCheckout(d, id);
     const folder = dir(id);
     const knownHosts = path.join(folder, "known_hosts");
     if (d.status === "pending") {
       await fs.copyFile(path.join(folder, "known_hosts.pending"), knownHosts);
-      const command = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", `UserKnownHostsFile=${knownHosts}`, "-o", "GlobalKnownHostsFile=/dev/null", "-o", "IdentitiesOnly=yes", "-i", path.join(folder, "identity")].map(q).join(" ");
+      const command = sshCommand(id);
       await fs.mkdir(path.dirname(d.path), { recursive: true, mode: 0o700 });
       // Reserve the destination atomically; never remove a pre-existing directory.
       await fs.mkdir(d.path, { mode: 0o700 });
       try {
         await exec("git", ["-c", `core.sshCommand=${command}`, "clone", "--", d.url, d.path], { timeout: 120000, maxBuffer: 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
         await exec("git", ["-C", d.path, "config", "--local", "core.sshCommand", command], { timeout: 10000 });
+        if (author) await writeAuthor(d.path, author.name, author.email);
       } catch (error) { await fs.rm(d.path, { recursive: true, force: true }); throw error; }
       d.status = "connected";
       await save(d);
@@ -76,5 +102,54 @@ export async function connect({ id, fingerprint }: { id: string; fingerprint: st
     // Opening the checkout creates a workspace and registers the project. Retry is safe after a registration error.
     await paseo.workspaces.open(d.path);
     return d;
-  } finally { active.delete(id); }
+  });
+}
+
+export async function author({ id }: { id: string }) {
+  const d = await read(id); assertCheckout(d, id);
+  if (d.status !== "connected") throw new Error("Connect the repository first.");
+  async function get(key: string) {
+    try { return (await exec("git", ["-C", d.path, "config", "--get", key], { timeout: 10000 })).stdout.trim(); }
+    catch (error) { if ((error as { code?: number }).code === 1) return ""; throw error; }
+  }
+  return { name: await get("user.name"), email: await get("user.email") };
+}
+export async function setAuthor({ id, name, email }: { id: string; name: string; email: string }) {
+  return locked(id, async () => {
+    const d = await read(id); assertCheckout(d, id);
+    if (d.status !== "connected") throw new Error("Connect the repository first.");
+    return writeAuthor(d.path, name, email);
+  });
+}
+export async function check({ id }: { id: string }) {
+  return locked(id, async () => {
+    const d = await read(id); assertCheckout(d, id);
+    if (d.status !== "connected") throw new Error("Connect the repository first.");
+    const remote = parseRemote(d.url);
+    await exec("git", ["-c", `core.sshCommand=${sshCommand(id)}`, "ls-remote", "--", remote.url], { timeout: 30000, maxBuffer: 1024 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+    return { message: "Read access verified. Write access was not tested." };
+  });
+}
+export async function remove({ id, deleteCheckout, confirmation }: { id: string; deleteCheckout: boolean; confirmation: "DELETE" }) {
+  if (confirmation !== "DELETE") throw new Error("Confirmation required.");
+  return locked(id, async () => {
+    const d = await read(id); assertCheckout(d, id);
+    if (deleteCheckout) {
+      let stat;
+      try { stat = await fs.lstat(d.path); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      if (stat) {
+        if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Checkout is not a real directory; refusing deletion.");
+        const parent = await fs.realpath(path.dirname(d.path));
+        if (await fs.realpath(d.path) !== path.join(parent, id)) throw new Error("Checkout resolves outside its expected location.");
+        if (d.status !== "connected") throw new Error("Unexpected checkout for a pending connection; remove it manually after inspection.");
+        const result = await exec("git", ["-C", d.path, "worktree", "list", "--porcelain", "-z"], { timeout: 10000 });
+        const worktrees = result.stdout.split("\0").filter(line => line.startsWith("worktree "));
+        if (worktrees.length !== 1) throw new Error("Remove linked worktrees first; deleting the main checkout would break them.");
+        if (await fs.realpath(worktrees[0].slice("worktree ".length)) !== await fs.realpath(d.path)) throw new Error("The directory is not the main checkout; refusing deletion.");
+        await fs.rm(d.path, { recursive: true });
+      }
+    }
+    await fs.rm(dir(id), { recursive: true });
+    return { deletedCheckout: deleteCheckout, checkoutPath: d.path };
+  });
 }
