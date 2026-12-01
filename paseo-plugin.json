@@ -1,0 +1,6 @@
+{
+  "id": "paseo-git-connect",
+  "name": "Git connect",
+  "description": "Connect private GitHub and GitLab repositories with per-repository SSH deploy keys.",
+  "requirements": { "paseo": ">=0.13.2" }
+}
